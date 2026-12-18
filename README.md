@@ -1,4 +1,4 @@
-## DLoop: Looped Speculative Decoding
+## DLoop: Looped Speculative Decoding (ICLR 2027)
 [![arXiv](https://img.shields.io/badge/arXiv%20paper-2610.07659-b31b1b.svg)](https://arxiv.org/abs/2610.07659)
 
 Welcome to the official PyTorch implementation of DLoop!
