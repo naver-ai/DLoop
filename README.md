@@ -11,6 +11,7 @@ Welcome to the official PyTorch implementation of DLoop!
 
 
 ## 🚀 News
+- **December 16, 2026** - DLoop is accepted to ICLR 2027!
 - **October 28, 2026** - The code and the [loop-aware trained draft models](#-overview) are released!
 - **October 6, 2026** - The DLoop paper is available on arXiv!
 
