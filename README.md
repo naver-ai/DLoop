@@ -168,6 +168,7 @@ length is drawn uniformly from `--ttt-length-dist`, the host's draft depth times
 | `--dloop-loss-weight 0.25` | DSpark, Domino | `loss = 0.75 × host loss + 0.25 × loop-stage loss`. DFlash normalizes the two CE terms jointly. |
 | `--position-offset-max 28672` | DFlash | Shifts each sample's RoPE positions by a random offset in `[0, 28672 − length]`, for the target and the draft. |
 | `--ttt-length-dist 7,14,21` | `train_eagle3.py` | Unroll lengths, one drawn uniformly per step (EAGLE-3 `7,14,21`; MTP `3,6,9` for Qwen3.5, `6,12,18` for Gemma 4). |
+| `--loss-norm step` | all | Default: averages the loss over all supervised positions of the optimizer step (all GPUs and accumulated micro batches). `rank` averages on each GPU separately, so with `--batch-size 1` every conversation counts the same; the released checkpoints were trained with `rank`. |
 | `--on-the-fly-loader` | all | Tokenizes in the DataLoader workers instead of preprocessing the whole dataset upfront. |
 
 Checkpoints `outputs/<run>/epoch_{e}_step_{s}` are standard checkpoints of their host

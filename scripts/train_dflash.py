@@ -146,6 +146,18 @@ def _add_dflash_loss_args(parser: argparse.ArgumentParser) -> None:
         help="Smoothing alpha for D-PACE objectives.",
     )
 
+    loss_group.add_argument(
+        "--loss-norm",
+        type=str,
+        default="step",
+        choices=["step", "rank"],
+        help="Loss normalization. step: one weighted mean over all GPUs and "
+        "accumulated micro batches, so every supervised position counts the "
+        "same. rank: each GPU averages over its own micro batch, so with "
+        "--batch-size 1 every conversation counts the same (how the released "
+        "DLoop checkpoints were trained). The logged train loss stays the rank mean.",
+    )
+
 
 def _add_dloop_args(parser: argparse.ArgumentParser) -> None:
     dloop_group = parser.add_argument_group("DLoop")
@@ -788,7 +800,10 @@ def main():
                     position_offsets=position_offsets,
                 )
 
-            (loss / args.accumulation_steps).backward()
+            if args.loss_norm == "step":
+                optimizer.backward_step_mean(*_model_metrics["loss_terms"])
+            else:
+                (loss / args.accumulation_steps).backward()
 
             if global_step % args.accumulation_steps == 0:
                 optimizer.step()

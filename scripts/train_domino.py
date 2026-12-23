@@ -142,6 +142,17 @@ def parse_args():
     training_group.add_argument("--warmup-ratio", type=float, default=0.04)
     training_group.add_argument("--max-grad-norm", type=float, default=1.0)
     training_group.add_argument("--accumulation-steps", type=int, default=1)
+    training_group.add_argument(
+        "--loss-norm",
+        type=str,
+        default="step",
+        choices=["step", "rank"],
+        help="Loss normalization. step: one weighted mean over all GPUs and "
+        "accumulated micro batches, so every supervised position counts the "
+        "same. rank: each GPU averages over its own micro batch, so with "
+        "--batch-size 1 every conversation counts the same (how the released "
+        "DLoop checkpoints were trained). The logged train loss stays the rank mean.",
+    )
     training_group.add_argument("--seed", type=int, default=42)
     training_group.add_argument("--resume", action="store_true")
     training_group.add_argument(
@@ -682,7 +693,11 @@ def main():
                 lambda_base=lambda_base,
             )
 
-            (loss / args.accumulation_steps).backward()
+            loss_terms = metrics.pop("loss_terms")
+            if args.loss_norm == "step":
+                optimizer.backward_step_mean(*loss_terms)
+            else:
+                (loss / args.accumulation_steps).backward()
 
             if global_step % args.accumulation_steps == 0:
                 optimizer.step()

@@ -38,6 +38,8 @@ class BF16Optimizer:
             self.fp32_params, lr=lr, weight_decay=weight_decay
         )
         self.last_grad_norm = None
+        # --loss-norm step: loss weight of the micro steps since the last step()
+        self._loss_weight = None
         self._grad_norm_process_group = None
         self._reduce_grad_norm_across_ranks = True
         self.scheduler = CosineAnnealingWarmupLR(
@@ -82,12 +84,38 @@ class BF16Optimizer:
             grad.mul_(clip_coef)
         return total_norm
 
+    def backward_step_mean(self, losses, weights):
+        """Backward for ``--loss-norm step``: one weighted mean over the whole
+        optimizer step (all ranks, all accumulated micro steps).
+
+        ``losses[j]`` is this rank's weighted mean of loss term j, coefficient
+        included, and ``weights[j]`` the weight sum it was divided by. Each term is
+        renormalized by its weight over all ranks (FSDP averages the gradients).
+        Micro steps count by the pooled weight of term 0; ``step`` divides their
+        sum out before clipping. That is the exact step mean of term 0; under
+        gradient accumulation, further terms with a weight sum of their own (loop
+        stage, MTP depths) are means over each micro step, combined with the
+        weights of term 0."""
+        weights = torch.stack([w.detach().float() for w in weights])
+        pooled = weights.clone()
+        dist.all_reduce(pooled)
+        pooled /= dist.get_world_size()
+        ratios = weights / pooled.clamp_min(1e-6)
+        loss = sum(term * ratio for term, ratio in zip(losses, ratios))
+        (loss * pooled[0]).backward()
+        self._loss_weight = pooled[0] + (
+            0 if self._loss_weight is None else self._loss_weight
+        )
+
     def step(self):
         with torch.no_grad():
             for p, mp in zip(self.model_params, self.fp32_params):
                 mp.grad = (
                     p.grad.detach().to(torch.float32) if p.grad is not None else None
                 )
+                if self._loss_weight is not None and mp.grad is not None:
+                    mp.grad.div_(self._loss_weight.clamp_min(1e-6))
+        self._loss_weight = None
         grad_norm = self._clip_grad_norm()
         self.last_grad_norm = grad_norm.detach()
         self.optimizer.step()

@@ -229,6 +229,17 @@ def build_parser() -> ArgumentParser:
     )
     training_group.add_argument("--seed", type=int, default=0)
     training_group.add_argument("--draft-accumulation-steps", type=int, default=1)
+    training_group.add_argument(
+        "--loss-norm",
+        type=str,
+        default="step",
+        choices=["step", "rank"],
+        help="Loss normalization. step: one weighted mean over all GPUs and "
+        "accumulated micro batches, so every supervised position counts the "
+        "same. rank: each GPU averages over its own micro batch, so with "
+        "--batch-size 1 every conversation counts the same (how the released "
+        "DLoop checkpoints were trained).",
+    )
 
     # LK / acceptance-rate loss arguments
     lk_group = parser.add_argument_group("lk loss")
@@ -484,6 +495,9 @@ def sanity_check(args: Namespace) -> None:
         raise ValueError(f"--kl-scale must be non-negative, got {args.kl_scale}")
     if args.kl_decay < 0:
         raise ValueError(f"--kl-decay must be non-negative, got {args.kl_decay}")
+    if args.loss_norm == "step" and args.lk_loss_type is not None:
+        # LK losses mix means with different denominators
+        raise ValueError("--lk-loss-type requires --loss-norm rank")
     if args.attention_backend == "usp":
         sp_sanity_check(args)
     if args.shard_target_output:
@@ -952,14 +966,18 @@ def run_forward(
 
 
 def run_backward_and_update(
-    args: Namespace, plosses: List[torch.Tensor], optimizer: Optimizer, global_step: int
+    args: Namespace,
+    plosses: List[torch.Tensor],
+    ploss_denoms: List[torch.Tensor],
+    optimizer: Optimizer,
+    global_step: int,
 ) -> Optional[torch.Tensor]:
     ploss_weight = [0.8**i for i in range(len(plosses))]
-    ploss = (
-        sum([ploss_weight[i] * plosses[i] for i in range(len(plosses))])
-        / args.draft_accumulation_steps
-    )
-    ploss.backward()
+    weighted = [ploss_weight[i] * plosses[i] for i in range(len(plosses))]
+    if args.loss_norm == "step":
+        optimizer.backward_step_mean(weighted, ploss_denoms)
+    else:
+        (sum(weighted) / args.draft_accumulation_steps).backward()
 
     if global_step % args.draft_accumulation_steps == 0:
         # BF16Optimizer computes the distributed pre-clip norm internally so
@@ -1325,7 +1343,9 @@ def main():
                 target_model,
                 is_online,
             )
-            grad_norm = run_backward_and_update(args, plosses, optimizer, global_step)
+            grad_norm = run_backward_and_update(
+                args, plosses, metric_loss_denoms, optimizer, global_step
+            )
             if grad_norm is not None:
                 grad_norms.append(grad_norm)
 

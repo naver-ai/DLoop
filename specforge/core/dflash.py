@@ -493,6 +493,7 @@ class OnlineDFlashModel(nn.Module):
             "accuracy_denom": n_labels,
             "main_accuracy": loss_main[2] / (loss_main[3] + 1e-6),
             "loop_accuracy": loss_stage[2] / (loss_stage[3] + 1e-6),
+            "loss_terms": ([loss], [w_sum]),
         }
         return loss, accuracy, metrics
 
@@ -504,7 +505,9 @@ class OnlineDFlashModel(nn.Module):
         position_offsets: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
         """Parallel block-wise training forward pass; returns
-        (loss, accuracy, metrics) — same shape as Domino's forward."""
+        (loss, accuracy, metrics) — same shape as Domino's forward.
+        ``metrics["loss_terms"]`` = (terms that add up to the loss, the weight sum
+        each was divided by), for ``--loss-norm step``."""
         if self.attention_backend == "flex_attention" and not FLEX_ATTENTION_AVAILABLE:
             raise ValueError(
                 "flex_attention is not available on this device; use sdpa/eager."
@@ -575,6 +578,7 @@ class OnlineDFlashModel(nn.Module):
             flat_weights = loss_weights.view(-1)
             valid_token_count = flat_weights.sum() + 1e-6
             loss = (loss_per_token * flat_weights).sum() / valid_token_count
+            loss_terms = ([loss], [flat_weights.sum()])
         elif self.loss_type in _DPACE_LOSS_TYPES:
             neg_log_q = loss_per_token.view_as(target_ids)
             with torch.no_grad():
@@ -587,6 +591,7 @@ class OnlineDFlashModel(nn.Module):
                 )
             loss_weights = weight_mask * dpace_weights
             loss = (neg_log_q * loss_weights).sum() / float(bsz)
+            loss_terms = ([loss], [loss.new_tensor(float(bsz))])
         else:
             raise ValueError(f"unknown loss_type {self.loss_type!r}")
 
@@ -597,7 +602,10 @@ class OnlineDFlashModel(nn.Module):
             accuracy_denom = binary_eval_mask.sum()
             accuracy = correct.sum().float() / (accuracy_denom + 1e-6)
 
-        return loss, accuracy, {"accuracy_denom": accuracy_denom}
+        return loss, accuracy, {
+            "accuracy_denom": accuracy_denom,
+            "loss_terms": loss_terms,
+        }
 
 
 class OnlineDominoModel(OnlineDFlashModel):
@@ -802,8 +810,8 @@ class OnlineDominoModel(OnlineDFlashModel):
         sampled: Tuple[torch.Tensor, torch.Tensor],
         main_hidden: torch.Tensor,
         lambda_base: float,
-    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        """Domino loss of DLoop stage k (labels t_{a+kB+1..a+kB+B}).
+    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
+        """Domino loss of DLoop stage k (labels t_{a+kB+1..a+kB+B}) and its weight sum.
 
         The backbone runs the deployed loop layout; the GRU head consumes the
         whole teacher-forced prefix t_a..t_{a+(k+1)B-1}, as its state is carried
@@ -874,7 +882,7 @@ class OnlineDominoModel(OnlineDFlashModel):
         with torch.no_grad():
             correct = (torch.argmax(flat_logits, dim=-1) == flat_targets) & loop_eval.reshape(-1)
             accuracy = correct.sum().float() / (loop_eval.sum().float() + 1e-6)
-        return loss, {"loop_accuracy": accuracy}
+        return loss, weight.sum(), {"loop_accuracy": accuracy}
 
     def forward(
         self,
@@ -964,9 +972,10 @@ class OnlineDominoModel(OnlineDFlashModel):
             )
         )
 
+        loss_terms = ([loss], [weight_mask.sum()])
         loop_metrics: Dict[str, torch.Tensor] = {}
         if self.loop_max_stage:
-            loop_loss, loop_metrics = self._domino_loop_loss(
+            loop_loss, loop_weight_sum, loop_metrics = self._domino_loop_loss(
                 input_ids=input_ids,
                 hidden_states=hidden_states,
                 loss_mask=loss_mask,
@@ -975,7 +984,9 @@ class OnlineDominoModel(OnlineDFlashModel):
                 lambda_base=lambda_base,
             )
             w = self.loop_loss_weight
-            loss = (1.0 - w) * loss + w * loop_loss
+            terms = [(1.0 - w) * loss, w * loop_loss]
+            loss_terms = (terms, [weight_mask.sum(), loop_weight_sum])
+            loss = terms[0] + terms[1]
 
         with torch.no_grad():
             pred_ids = torch.argmax(flat_logits, dim=-1)
@@ -997,6 +1008,7 @@ class OnlineDominoModel(OnlineDFlashModel):
                 lambda_base=lambda_base,
             )
             metrics["accuracy_denom"] = accuracy_denom
+            metrics["loss_terms"] = loss_terms
             metrics.update(loop_metrics)
 
         return loss, accuracy, metrics
@@ -1246,6 +1258,8 @@ class OnlineDSparkModel(OnlineDFlashModel):
             "l1_loss": l1_loss.detach(),
             "confidence_loss": confidence_loss.detach(),
             "confidence_abs_error": confidence_abs_error.detach(),
+            # CE, L1 and BCE share one weight sum
+            "loss_terms": ([loss], [ce_loss_den]),
         }
         return loss, metrics
 
@@ -1317,7 +1331,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
             target_last_hidden_states,
             safe_indices[:, :, -gamma:],
         )
-        loop_loss, _ = self._compute_dspark_loss(
+        loop_loss, stage_metrics = self._compute_dspark_loss(
             draft_logits=loop_logits,
             target_ids=loop_target_ids,
             eval_mask=loop_eval,
@@ -1328,7 +1342,10 @@ class OnlineDSparkModel(OnlineDFlashModel):
             flat = loop_logits.reshape(-1, loop_logits.size(-1))
             correct = (torch.argmax(flat, dim=-1) == loop_target_ids.reshape(-1)) & loop_eval.reshape(-1)
             accuracy = correct.sum().float() / (loop_eval.sum().float() + 1e-6)
-        return loop_loss, {"loop_accuracy": accuracy}
+        return loop_loss, {
+            "loop_accuracy": accuracy,
+            "loss_terms": stage_metrics["loss_terms"],
+        }
 
     def forward(
         self,
@@ -1398,8 +1415,11 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 input_ids, loss_mask, sampled, stage_hidden, k, target_last_hidden_states
             )
             w = self.loop_loss_weight
-            loss = (1.0 - w) * loss + w * loop_loss
+            terms = [(1.0 - w) * loss, w * loop_loss]
+            weight_sums = metrics["loss_terms"][1] + loop_metrics["loss_terms"][1]
+            loss = terms[0] + terms[1]
             metrics.update(loop_metrics)
+            metrics["loss_terms"] = (terms, weight_sums)
         flat_logits = draft_logits.reshape(-1, draft_logits.size(-1))
         flat_targets = target_ids.reshape(-1)
         binary_eval_mask = eval_mask.reshape(-1)
